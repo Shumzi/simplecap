@@ -8,7 +8,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, SW_SHOWNORMAL, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+};
 use windows::core::{HSTRING, w};
 
 /// A monitor in physical pixels (virtual-desktop coordinates).
@@ -47,6 +49,30 @@ pub fn exclude_from_capture(hwnd: isize) {
     unsafe {
         let _ = SetWindowDisplayAffinity(HWND(hwnd as *mut _), WDA_EXCLUDEFROMCAPTURE);
     }
+}
+
+/// Hide/show the window via DWM without un-mapping it (it keeps rendering while cloaked).
+pub fn cloak(hwnd: isize, on: bool) {
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let v = BOOL::from(on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_CLOAK,
+            &v as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// The window's real client size in physical pixels.
+pub fn client_size(hwnd: isize) -> (u32, u32) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(HWND(hwnd as *mut _), &mut r);
+    }
+    ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
 }
 
 /// Grab the given monitor as an RGBA image using GDI.

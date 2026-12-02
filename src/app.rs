@@ -87,6 +87,16 @@ pub struct App {
     /// Ring system sound feeds during a recording.
     sys_ring: Option<Arc<Ring>>,
     mic_retry: Option<Instant>,
+    /// Window is cloaked while it switches between toolbar and fullscreen overlay
+    /// (otherwise DWM briefly stretches the old frame across the screen).
+    cloaked: Option<Cloak>,
+    overlay_ready: bool,
+}
+
+struct Cloak {
+    since: Instant,
+    good_frames: u8,
+    good_since: Option<Instant>,
 }
 
 impl App {
@@ -111,6 +121,8 @@ impl App {
             rec_ring: None,
             sys_ring: None,
             mic_retry: None,
+            cloaked: None,
+            overlay_ready: false,
         };
         setup_fonts(&cc.egui_ctx);
         app.reopen_mic();
@@ -204,17 +216,50 @@ impl App {
     fn begin_select(&mut self, ctx: &egui::Context, purpose: Purpose, img: image::RgbaImage, mon: MonitorInfo) {
         self.panel = Panel::None;
         self.toolbar_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+        self.cloak();
+        self.overlay_ready = false;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.phase = Phase::Selecting(Box::new(Selecting { purpose, img, tex: None, mon, start: None, end: None }));
     }
 
     fn end_select(&mut self, ctx: &egui::Context) {
+        self.cloak();
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         if let Some(p) = self.toolbar_pos {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
         }
         self.phase = Phase::Idle;
+    }
+
+    fn cloak(&mut self) {
+        if let Some(h) = self.hwnd {
+            screen::cloak(h, true);
+            self.cloaked = Some(Cloak { since: Instant::now(), good_frames: 0, good_since: None });
+        }
+    }
+
+    /// Uncloak once the window has really reached `expect` (physical px, checked with Win32, not
+    /// egui's possibly stale idea of it) and has kept drawing at that size for a few frames.
+    fn maybe_uncloak(&mut self, settled: bool, expect: (u32, u32)) {
+        let Some(h) = self.hwnd else { return };
+        let Some(c) = &mut self.cloaked else { return };
+        let actual = screen::client_size(h);
+        let close = |a: u32, b: u32| a.abs_diff(b) <= 2;
+        if settled && close(actual.0, expect.0) && close(actual.1, expect.1) {
+            c.good_frames = c.good_frames.saturating_add(1);
+            c.good_since.get_or_insert_with(Instant::now);
+        } else {
+            c.good_frames = 0;
+            c.good_since = None;
+        }
+        let stable = c.good_frames >= 3 && c.good_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(60));
+        if stable || c.since.elapsed() > Duration::from_millis(1500) {
+            if let Some(h) = self.hwnd {
+                screen::cloak(h, false);
+            }
+            self.cloaked = None;
+        }
     }
 
     fn save_screenshot(&mut self, ctx: &egui::Context, img: image::RgbaImage) {
@@ -404,6 +449,7 @@ impl App {
         let ready = ctx.input(|i| i.viewport().fullscreen == Some(true))
             && (rect.width() * ppp - sel.img.width() as f32).abs() < 4.0
             && (rect.height() * ppp - sel.img.height() as f32).abs() < 4.0;
+        self.overlay_ready = ready;
         if ready && resp.drag_started() {
             sel.start = ctx.input(|i| i.pointer.press_origin());
             sel.end = sel.start;
@@ -506,12 +552,21 @@ impl App {
         match &self.phase {
             Phase::Countdown { until, .. } => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+                let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Recording in {left}…")).size(16.0).strong());
-                    if ui.button("Cancel").clicked() {
-                        self.phase = Phase::Idle;
+                    // Sense drag too so the draggable background can't steal the press,
+                    // and react on press since the countdown may end before a release.
+                    let b = big_button(ui, RichText::new("✕  Cancel"), None)
+                        .interact(Sense::click_and_drag())
+                        .on_hover_text("Cancel (Esc)");
+                    if b.clicked() || b.drag_started() || b.is_pointer_button_down_on() {
+                        cancel = true;
                     }
                 });
+                if cancel {
+                    self.phase = Phase::Idle;
+                }
             }
             Phase::Recording(rec) => {
                 let secs = rec.started.elapsed().as_secs();
@@ -775,6 +830,15 @@ impl eframe::App for App {
 
         if matches!(self.phase, Phase::Selecting(_)) {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.overlay_ui(ui));
+            let ready = self.overlay_ready;
+            let expect = match &self.phase {
+                Phase::Selecting(sel) => (sel.img.width(), sel.img.height()),
+                _ => (0, 0),
+            };
+            self.maybe_uncloak(ready, expect);
+            if self.cloaked.is_some() {
+                ctx.request_repaint();
+            }
             return;
         }
 
@@ -785,18 +849,29 @@ impl eframe::App for App {
         let used = egui::CentralPanel::default()
             .frame(frame_style)
             .show(ui, |ui| {
-                ui.with_layout(Layout::top_down(Align::Min), |ui| self.toolbar_ui(ui));
-                ui.min_rect().size()
+                // Measure the toolbar itself; the panel's own rect always fills the window.
+                ui.with_layout(Layout::top_down(Align::Min), |ui| self.toolbar_ui(ui)).response.rect.size()
             })
             .inner;
 
         // Shrink-wrap the window around the toolbar.
-        if !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-            let want = (used + Vec2::splat(MARGIN * 2.0)).ceil();
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let mut settled = false;
+        let mut expect = (0, 0);
+        if !fullscreen {
+            let want = (used + Vec2::splat(MARGIN * 2.0 + 2.0)).ceil();
             let have = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())).unwrap_or(want);
             if (want - have).length() > 1.0 {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(want));
+            } else {
+                settled = true;
+                let ppp = ctx.pixels_per_point();
+                expect = ((have.x * ppp).round() as u32, (have.y * ppp).round() as u32);
             }
+        }
+        self.maybe_uncloak(settled, expect);
+        if self.cloaked.is_some() {
+            ctx.request_repaint();
         }
     }
 }

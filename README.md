@@ -1,6 +1,6 @@
 # SimpleCap
 
-A tiny, portable screenshot + screen recorder for Windows 10/11. It's a single ~11 MB `.exe` with no installer, no editor and no settings maze.
+A tiny, portable screenshot + screen recorder for Windows 10/11. It's a single ~7 MB `.exe` with no installer, no editor and no settings maze.
 
 ![toolbar](docs/toolbar.png)
 
