@@ -7,7 +7,7 @@ A tiny portable Windows 10/11 screenshot and screen recorder written in Rust (ed
 - **Modes.** Region and Full screen.
   - Region freezes and dims the screen; you drag a rectangle. Esc or right-click cancels.
   - Full screen captures the monitor the toolbar is on.
-- **📷 Screenshot.** Saved as PNG and copied to the clipboard. **⏺ Record** runs a 3-2-1 countdown (Cancel button or Esc), then the toolbar turns into ■ Stop plus a timer. There is no pause.
+- **📷 Screenshot.** Saved as PNG and copied to the clipboard. **⏺ Record** runs a 3-2-1 countdown (Cancel button or Esc), then the toolbar turns into ■ Stop plus a timer. There is no pause. From the moment a region is picked until Stop, a red, click-through rectangle marks it (not in the video).
 - **🎤 Mic.** The button toggles mute. A ▾ caret picks the mic. The mic name shows under the button with a live level bar.
 - **💻 Sound.** System sound via loopback, off by default, with its own level bar.
 - **Quality presets.** MP4 H.264+AAC:
@@ -24,11 +24,13 @@ A tiny portable Windows 10/11 screenshot and screen recorder written in Rust (ed
 - **Robustness.** It must never crash: errors become toasts, recording runs under `catch_unwind`, and the panic hook writes `simplecap.log`.
 
 ## Code map
-- `src/main.rs`: sets per-monitor DPI awareness v2, adds the panic hook, sets eframe options (wgpu **dx12 only**; glow rendered a white window on Intel Iris Xe).
-- `src/app.rs`: the whole UI and state machine.
+- `src/main.rs`: adds the panic hook, sets eframe options (wgpu **dx12 only**; glow rendered a white window on Intel Iris Xe).
+- `src/app.rs`: state, actions and the state machine. `app/toolbar.rs` draws the toolbar, `app/overlay.rs` is region selection, `app/source.rs` is one audio source (mic or system sound).
   - Phases: Idle → Selecting → Countdown → Recording → Saving.
   - The selection overlay is the *same window* switched to fullscreen. It's DWM-cloaked during the switch, otherwise the old frame flashes stretched across the screen. The window is uncloaked only once the Win32 client size matches and has stayed stable (`maybe_uncloak`).
+  - Presentation goes through a DirectComposition visual (`main.rs`), so resizing for a dropdown doesn't stretch the old frame. The newly exposed area can still be blank for one frame. Tried and rejected: a fixed-size transparent window clipped with `SetWindowRgn` (white corners, no native shadow).
   - The toolbar window shrink-wraps to the `with_layout` response rect, not the panel rect.
+- `src/border.rs`: the rectangle around the region during countdown and recording, a plain Win32 window excluded from capture.
 - `src/recorder.rs`: Windows Graphics Capture (windows-capture 2.0.1) → constant-fps pacer → `VideoEncoder`.
   - Halves the resolution when width > 2560. Dimensions are kept even.
   - Audio is mixed from rings at 48 kHz stereo i16, kept on the wall clock.
@@ -47,7 +49,7 @@ A tiny portable Windows 10/11 screenshot and screen recorder written in Rust (ed
   3. Commit and push.
   4. Run `gh release create vX.Y.Z target/release/simplecap.exe`.
 - Testing UI from a script:
-  - The window is excluded from screenshots, so you can't see it.
+  - The window is excluded from screenshots, so you can't see it. Debug builds started with `SIMPLECAP_VISIBLE=1` are visible, so you can film them (ffmpeg `gdigrab`).
   - Drive it with `SetCursorPos`/`mouse_event` from a **DPI-aware** PowerShell (`SetProcessDPIAware`), and click relative to `GetWindowRect`.
   - Verify the output with `ffprobe` (frame count / fps).
   - Delete any test recordings you create.

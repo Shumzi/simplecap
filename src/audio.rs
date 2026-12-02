@@ -154,7 +154,7 @@ fn open_stream(
     {
         device
             .build_input_stream::<T, _, _>(
-                config.clone(),
+                *config,
                 move |data: &[T], _| {
                     let (out, peak) = conv.process(data);
                     on_data(out, peak);

@@ -13,8 +13,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
+/// A rectangle inside a monitor, in physical pixels.
+#[derive(Clone, Copy)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// A monitor in physical pixels (virtual-desktop coordinates).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MonitorInfo {
     pub hmonitor: isize,
     pub x: i32,
@@ -44,8 +53,12 @@ pub fn monitor_for_window(hwnd: isize) -> Option<MonitorInfo> {
     }
 }
 
-/// Keep our own toolbar out of screenshots and recordings (Windows 10 2004+).
+/// Keep our own windows out of screenshots and recordings (Windows 10 2004+).
 pub fn exclude_from_capture(hwnd: isize) {
+    // Debug builds only: SIMPLECAP_VISIBLE=1 lets a test script film our windows.
+    if cfg!(debug_assertions) && std::env::var_os("SIMPLECAP_VISIBLE").is_some() {
+        return;
+    }
     unsafe {
         let _ = SetWindowDisplayAffinity(HWND(hwnd as *mut _), WDA_EXCLUDEFROMCAPTURE);
     }
@@ -115,7 +128,7 @@ pub fn grab_monitor(m: &MonitorInfo) -> Result<image::RgbaImage, String> {
         if lines == 0 {
             return Err("Screen capture failed".into());
         }
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2); // BGRA -> RGBA
             px[3] = 255;
         }

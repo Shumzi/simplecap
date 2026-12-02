@@ -1,7 +1,7 @@
 //! Screen recording: Windows Graphics Capture -> fixed-rate frame pacer -> Media Foundation H.264/AAC MP4.
 
 use crate::audio::{self, Ring};
-use crate::screen::MonitorInfo;
+use crate::screen::{MonitorInfo, PixelRect};
 use crate::settings::Quality;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,11 +27,8 @@ type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
 
 #[derive(Clone)]
 struct Geometry {
-    /// Crop rectangle inside the monitor, in physical pixels.
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+    /// The part of the monitor to record.
+    src: PixelRect,
     /// 1 = native, 2 = half size.
     div: u32,
     out_w: u32,
@@ -39,10 +36,10 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn new(crop: (u32, u32, u32, u32), mon: &MonitorInfo) -> Result<Self, String> {
-        let (x, y) = (crop.0.min(mon.width - 1), crop.1.min(mon.height - 1));
-        let w = crop.2.min(mon.width - x);
-        let h = crop.3.min(mon.height - y);
+    fn new(crop: PixelRect, mon: &MonitorInfo) -> Result<Self, String> {
+        let (x, y) = (crop.x.min(mon.width - 1), crop.y.min(mon.height - 1));
+        let w = crop.w.min(mon.width - x);
+        let h = crop.h.min(mon.height - y);
         let div = if w > MAX_WIDTH { 2 } else { 1 };
         // H.264 needs even dimensions.
         let out_w = (w / div) & !1;
@@ -50,7 +47,7 @@ impl Geometry {
         if out_w < 16 || out_h < 16 {
             return Err("The selected area is too small to record".into());
         }
-        Ok(Self { x, y, w: out_w * div, h: out_h * div, div, out_w, out_h })
+        Ok(Self { src: PixelRect { x, y, w: out_w * div, h: out_h * div }, div, out_w, out_h })
     }
 }
 
@@ -58,12 +55,13 @@ struct Flags {
     geo: Geometry,
     slot: Slot,
     min_interval: Duration,
-    got_frame: Arc<AtomicBool>,
 }
 
 struct Capturer {
     flags: Flags,
     last: Option<Instant>,
+    /// An old frame's buffer, reused for the next frame.
+    spare: Vec<u8>,
 }
 
 impl GraphicsCaptureApiHandler for Capturer {
@@ -71,7 +69,7 @@ impl GraphicsCaptureApiHandler for Capturer {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { flags: ctx.flags, last: None })
+        Ok(Self { flags: ctx.flags, last: None, spare: Vec::new() })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -79,15 +77,17 @@ impl GraphicsCaptureApiHandler for Capturer {
             return Ok(());
         }
         let g = &self.flags.geo;
-        if g.x + g.w > frame.width() || g.y + g.h > frame.height() {
+        let r = g.src;
+        if r.x + r.w > frame.width() || r.y + r.h > frame.height() {
             return Ok(()); // display mode changed mid-recording; keep the last good frame
         }
         self.last = Some(Instant::now());
-        let mut fb = frame.buffer_crop(g.x, g.y, g.x + g.w, g.y + g.h)?;
+        let mut fb = frame.buffer_crop(r.x, r.y, r.x + r.w, r.y + r.h)?;
         let pitch = fb.row_pitch() as usize;
         let src = fb.as_raw_buffer();
         let (ow, oh) = (g.out_w as usize, g.out_h as usize);
-        let mut out = vec![0u8; ow * oh * 4];
+        let mut out = std::mem::take(&mut self.spare);
+        out.resize(ow * oh * 4, 0);
         for oy in 0..oh {
             let dst = &mut out[(oh - 1 - oy) * ow * 4..][..ow * 4];
             if g.div == 1 {
@@ -105,9 +105,10 @@ impl GraphicsCaptureApiHandler for Capturer {
             }
         }
         if let Ok(mut s) = self.flags.slot.lock() {
-            *s = Some(Arc::new(out));
+            let old = s.replace(Arc::new(out));
+            // Reusable unless the encoder is still reading it.
+            self.spare = old.and_then(Arc::into_inner).unwrap_or_default();
         }
-        self.flags.got_frame.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -115,11 +116,10 @@ impl GraphicsCaptureApiHandler for Capturer {
 pub struct RecordOptions {
     pub monitor: MonitorInfo,
     /// Region inside the monitor in physical pixels; `None` = whole monitor.
-    pub crop: Option<(u32, u32, u32, u32)>,
+    pub crop: Option<PixelRect>,
     pub quality: Quality,
-    /// Rings the live mic / system sound feed while recording (None = off).
-    pub mic_ring: Option<Arc<Ring>>,
-    pub sys_ring: Option<Arc<Ring>>,
+    /// Audio from the live mic / system sound while recording (empty = silent video).
+    pub rings: Vec<Arc<Ring>>,
     pub path: PathBuf,
 }
 
@@ -131,7 +131,7 @@ pub struct Recording {
 
 impl Recording {
     pub fn start(opts: RecordOptions) -> Result<Recording, String> {
-        let crop = opts.crop.unwrap_or((0, 0, opts.monitor.width, opts.monitor.height));
+        let crop = opts.crop.unwrap_or(PixelRect { x: 0, y: 0, w: opts.monitor.width, h: opts.monitor.height });
         let geo = Geometry::new(crop, &opts.monitor)?;
         if let Some(dir) = opts.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("Can't create folder: {e}"))?;
@@ -183,7 +183,6 @@ fn run(opts: RecordOptions, geo: Geometry, stop: Arc<AtomicBool>) -> Result<Path
     }
     let fps = opts.quality.fps();
     let slot: Slot = Arc::default();
-    let got_frame = Arc::new(AtomicBool::new(false));
 
     let settings = Settings::new(
         Monitor::from_raw_hmonitor(opts.monitor.hmonitor as *mut _),
@@ -197,14 +196,13 @@ fn run(opts: RecordOptions, geo: Geometry, stop: Arc<AtomicBool>) -> Result<Path
             geo: geo.clone(),
             slot: slot.clone(),
             min_interval: Duration::from_millis((1000 / fps as u64).saturating_sub(3)),
-            got_frame: got_frame.clone(),
         },
     );
     let control = Capturer::start_free_threaded(settings).map_err(|e| format!("Screen capture failed: {e}"))?;
 
     // Wait for the first frame so video and audio start together.
     let wait = Instant::now();
-    while !got_frame.load(Ordering::Relaxed) {
+    while slot.lock().is_ok_and(|s| s.is_none()) {
         if stop.load(Ordering::Relaxed) || control.is_finished() || wait.elapsed() > Duration::from_secs(5) {
             let _ = control.stop();
             return Err("Screen capture didn't start".into());
@@ -212,9 +210,7 @@ fn run(opts: RecordOptions, geo: Geometry, stop: Arc<AtomicBool>) -> Result<Path
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // Audio sources are fed by the UI's live mic / system-sound streams.
-    let rings: Vec<Arc<Ring>> = opts.mic_ring.iter().chain(opts.sys_ring.iter()).cloned().collect();
-    let has_audio = !rings.is_empty();
+    let has_audio = !opts.rings.is_empty();
 
     let q = opts.quality;
     let mut encoder = VideoEncoder::new(
@@ -271,7 +267,7 @@ fn run(opts: RecordOptions, geo: Geometry, stop: Arc<AtomicBool>) -> Result<Path
             if n >= 960 {
                 mix.clear();
                 mix.resize(n * 2, 0.0);
-                for r in &rings {
+                for r in &opts.rings {
                     r.mix_into(&mut mix);
                 }
                 pcm.clear();

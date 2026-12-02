@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod border;
 mod recorder;
 mod screen;
 mod settings;
@@ -9,11 +10,8 @@ mod settings;
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    // Real pixels on every monitor (125%/150% scaling), before any window or capture exists.
-    unsafe {
-        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    // (winit makes the process per-monitor DPI aware before any window exists.)
+
     // Never show a crash dialog; leave a note next to the exe instead.
     std::panic::set_hook(Box::new(|info| {
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
@@ -25,6 +23,11 @@ fn main() -> eframe::Result {
         }
     }));
 
+    // Present through a DirectComposition visual: when the window resizes (opening a dropdown), the
+    // old frame stays 1:1 until the next one. An HWND swapchain gets stretched by DWM and jitters.
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SimpleCap")
@@ -35,6 +38,7 @@ fn main() -> eframe::Result {
             .with_inner_size([620.0, 80.0])
             .with_icon(icon()),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
         ..Default::default()
     };
     eframe::run_native("SimpleCap", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
@@ -54,7 +58,7 @@ fn icon() -> egui::IconData {
             let dy = (fy - c).abs() - (c - r);
             let outside = dx.max(0.0).hypot(dy.max(0.0)) - r;
             let a = (0.5 - outside).clamp(0.0, 1.0);
-            let dot = ((fx - c).hypot(fy - c) - 16.0).clamp(-0.5, 0.5) * -1.0 + 0.5;
+            let dot = 0.5 - ((fx - c).hypot(fy - c) - 16.0).clamp(-0.5, 0.5);
             let (r, g, b) = (
                 (40.0 * (1.0 - dot) + 232.0 * dot) as u8,
                 (44.0 * (1.0 - dot) + 64.0 * dot) as u8,
